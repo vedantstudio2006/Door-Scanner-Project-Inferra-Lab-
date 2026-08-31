@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Fast Door Scanner</title>
+
+<!-- High-Speed Barcode Reader Engine -->
+<script src="https://unpkg.com/@zxing/library@latest"></script>
+
+<style>
+  :root {
+    --green: #15803d;
+    --red: #b91c1c;
+    --bg: #090d16;
+    --card: #1e293b;
+    --text: #f8fafc;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 20px;
+  }
+
+  h1 { font-size: 1.25rem; margin-bottom: 16px; text-align: center; }
+
+  #viewport-wrapper {
+    position: relative;
+    width: 100%;
+    max-width: 450px;
+    aspect-ratio: 4/3;
+    border-radius: 16px;
+    overflow: hidden;
+    background: #000;
+    box-shadow: 0 10px 25px rgba(0,0,0,0.5);
+  }
+
+  video {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+
+  .reticle {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 200px;
+    height: 200px;
+    transform: translate(-50%, -50%);
+    border: 2px dashed rgba(255, 255, 255, 0.5);
+    border-radius: 12px;
+    pointer-events: none;
+  }
+
+  #banner {
+    width: 100%;
+    max-width: 450px;
+    margin-top: 16px;
+    padding: 16px;
+    border-radius: 12px;
+    font-size: 1.05rem;
+    font-weight: 700;
+    text-align: center;
+    display: none;
+  }
+
+  #banner.success { background: var(--green); color: white; display: block; }
+  #banner.error { background: var(--red); color: white; display: block; }
+
+  #status { margin-top: 12px; color: #94a3b8; font-size: 0.95rem; text-align: center; }
+
+  button {
+    margin-top: 16px;
+    width: 100%;
+    max-width: 450px;
+    padding: 16px;
+    font-size: 1rem;
+    font-weight: 700;
+    border: none;
+    border-radius: 12px;
+    background: #2563eb;
+    color: white;
+    cursor: pointer;
+  }
+
+  button:active { background: #1d4ed8; }
+</style>
+</head>
+<body>
+
+<h1>Door Scanner — Instant Check-In</h1>
+
+<div id="viewport-wrapper">
+  <video id="video"></video>
+  <div class="reticle"></div>
+</div>
+
+<div id="banner"></div>
+<div id="status">Starting camera...</div>
+
+<button id="reset-btn" style="display: none;">Scan Next Candidate</button>
+
+<audio id="beep-sound" preload="auto">
+  <source src="https://actions.google.com/sounds/v1/alarms/beep_short.ogg" type="audio/ogg">
+</audio>
+
+<script>
+  // ---------------------------------------------------------------------
+  // CONFIG — Replace with your actual Supabase Credentials
+  // ---------------------------------------------------------------------
+  const SUPABASE_URL = "https://qvuqrdsczbfjulofpipe.supabase.co";
+  const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InF2dXFyZHNjemJmanVsb2ZwaXBlIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODY4OTQwMDgsImV4cCI6MjEwMjQ3MDAwOH0.BMEu3VvLwcSbVqaINASDJH1DBkROKJCSHTVGpFIU4c8";
+  // ---------------------------------------------------------------------
+
+  const video = document.getElementById("video");
+  const banner = document.getElementById("banner");
+  const statusEl = document.getElementById("status");
+  const resetBtn = document.getElementById("reset-btn");
+  const beepSound = document.getElementById("beep-sound");
+
+  let codeReader = null;
+  let isScanning = false;
+
+  function parseCandidateId(raw) {
+    const match = raw.trim().match(/(\d+)\s*$/);
+    return match ? parseInt(match[1], 10) : null;
+  }
+
+  function showBanner(text, type) {
+    banner.textContent = text;
+    banner.className = type;
+  }
+
+  function playBeep() {
+    beepSound.currentTime = 0;
+    beepSound.play().catch(() => {});
+  }
+
+  // Automatic REST API Upsert (Creates row id=1 if missing, updates if present)
+  async function updateActiveCandidate(candidateId) {
+    const endpoint = `${SUPABASE_URL}/rest/v1/active_interview`;
+    
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "apikey": SUPABASE_ANON_KEY,
+        "Authorization": `Bearer ${SUPABASE_ANON_KEY}`,
+        "Content-Type": "application/json",
+        "Prefer": "resolution=merge-duplicates"
+      },
+      body: JSON.stringify({
+        id: 1,
+        current_candidate_id: candidateId,
+        updated_at: new Date().toISOString()
+      })
+    });
+
+    if (!response.ok) {
+      const errText = await response.text();
+      throw new Error(errText);
+    }
+  }
+
+  async function handleScanResult(result) {
+    if (!isScanning) return;
+    isScanning = false; // Lock scanning loop immediately
+
+    playBeep();
+    codeReader.reset(); // Pause camera stream
+
+    const candidateId = parseCandidateId(result.getText());
+
+    if (candidateId === null) {
+      showBanner(`Invalid QR payload: "${result.getText()}"`, "error");
+      statusEl.textContent = "Click 'Scan Next Candidate' to try again.";
+      resetBtn.style.display = "block";
+      return;
+    }
+
+    statusEl.textContent = "Updating database...";
+
+    try {
+      await updateActiveCandidate(candidateId);
+      showBanner(`Checked in CAND-${candidateId} successfully!`, "success");
+      statusEl.textContent = "Database updated instantly.";
+    } catch (err) {
+      console.error(err);
+      showBanner(`Scanned CAND-${candidateId}, but database write failed.`, "error");
+      statusEl.textContent = "Check Supabase permissions / RLS settings.";
+    }
+
+    resetBtn.style.display = "block";
+  }
+
+  async function startScanner() {
+    banner.style.display = "none";
+    resetBtn.style.display = "none";
+    statusEl.textContent = "Point camera at QR code";
+    isScanning = true;
+
+    if (!codeReader) {
+      codeReader = new ZXing.BrowserQRCodeReader();
+    }
+
+    try {
+      // Continuously decodes from default camera (user/environment) at maximum speed
+      await codeReader.decodeFromVideoDevice(undefined, "video", (result, err) => {
+        if (result && isScanning) {
+          handleScanResult(result);
+        }
+      });
+    } catch (err) {
+      console.error(err);
+      statusEl.textContent = "Failed to access camera. Ensure permissions are allowed.";
+    }
+  }
+
+  resetBtn.addEventListener("click", startScanner);
+  window.addEventListener("load", startScanner);
+</script>
+
+</body>
+</html>
